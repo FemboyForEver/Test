@@ -1,0 +1,568 @@
+--===================================================================================--
+--                               SHIDO VEHICLE MENU v4                               --
+--                  INTERFACE SHIDO NATIVE (NO RAYFIELD) - ALL PLATFORMS             --
+--===================================================================================--
+
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+
+local player = Players.LocalPlayer
+local Camera = workspace.CurrentCamera
+local IsMobile = UserInputService.TouchEnabled
+
+-- ========= CONFIGURATION DES PARAMETRES DU VEHICULE =========
+local velocityMult = 0.5        -- Puissance boost basique
+local velocityMult2 = 0.4       -- Puissance frein
+local jumpPower = 50            -- Puissance saut
+local maxMPH = 1000             -- Vitesse max (MPH)
+local accelerationMPH = 300     -- Accélération brute (MPH/s)
+local flyBoostPower = 180       -- Puissance du vol caméra
+local keepVehicleUpright = true -- Garder le véhicule droit
+local liftForce = 65            -- Force de sustentation
+
+local accelerating = false      -- État d'accélération
+local flyBoosting = false       -- État de vol caméra
+local realisticMode = false     -- Mode de courbe d'accélération
+local originalPhysicalProps = nil
+
+local function MPHtoStuds(mph)
+	return mph / 0.626
+end
+
+-- ========= ASSIGNATION DES SYSTEMES DE TOUCHES MULTI-SUPPORT =========
+local binds = {
+	boost = Enum.KeyCode.ButtonA,
+	accel = Enum.KeyCode.ButtonR2,
+	brake = Enum.KeyCode.ButtonB,
+	stop  = Enum.KeyCode.ButtonX,
+	jump  = Enum.KeyCode.ButtonY,
+	flyBoost = Enum.KeyCode.ButtonL1
+}
+
+local pcBinds = {
+	boost = Enum.KeyCode.LeftShift,
+	brake = Enum.KeyCode.S,
+	stop  = Enum.KeyCode.X,
+	jump  = Enum.KeyCode.Space,
+	flyBoost = Enum.KeyCode.E
+}
+
+-- ========= GESTIONNAIRE DU SIEGE DU VEHICULE =========
+local function GetSeat()
+	local char = player.Character
+	if not char then return nil end
+	local hum = char:FindFirstChildWhichIsA("Humanoid")
+	if hum then 
+		local seat = hum.SeatPart
+		if seat and (seat:IsA("VehicleSeat") or seat:IsA("Seat")) then
+			return seat
+		end
+	end
+	return nil
+end
+
+-- ========= ACTIONS PHYSIQUES DU VEHICULE =========
+local function ExecuteBoost()
+	local seat = GetSeat()
+	if seat then seat.AssemblyLinearVelocity += seat.CFrame.LookVector * (velocityMult * 120) end
+end
+
+local function ExecuteBrake()
+	accelerating = false
+	local seat = GetSeat()
+	if seat then seat.AssemblyLinearVelocity *= (1 - velocityMult2) end
+end
+
+local function ExecuteStop()
+	accelerating = false
+	local seat = GetSeat()
+	if seat then
+		seat.AssemblyLinearVelocity = Vector3.zero
+		seat.AssemblyAngularVelocity = Vector3.zero
+	end
+end
+
+local function ExecuteJump()
+	local seat = GetSeat()
+	if seat then seat.AssemblyLinearVelocity += Vector3.new(0, jumpPower, 0) end
+end
+
+-- ========= FORCE DE STABILISATION (ALIGNORIENTATION COMPATIBLE MOBILE) =========
+local attachment0, attachment1, alignOrientation
+local function StartFlyBoost()
+	local seat = GetSeat()
+	if not seat then return end
+	flyBoosting = true
+	if not originalPhysicalProps then originalPhysicalProps = seat.CustomPhysicalProperties or PhysicalProperties.new(0.7, 0.3, 0.5, 1, 1) end
+	seat.CustomPhysicalProperties = PhysicalProperties.new(originalPhysicalProps.Density, 0, originalPhysicalProps.Elasticity, originalPhysicalProps.FrictionWeight, originalPhysicalProps.ElasticityWeight)
+
+	if keepVehicleUpright and not alignOrientation then
+		attachment0 = Instance.new("Attachment") or attachment0; attachment0.Parent = seat
+		attachment1 = Instance.new("Attachment") or attachment1; attachment1.WorldCFrame = CFrame.new(seat.Position) * CFrame.Angles(0, math.rad(seat.Orientation.Y), 0); attachment1.Parent = workspace.Terrain
+		alignOrientation = Instance.new("AlignOrientation")
+		alignOrientation.MaxTorque = 10000000
+		alignOrientation.Responsiveness = 20
+		alignOrientation.Mode = Enum.OrientationMode.TwoAttachment
+		alignOrientation.Attachment0 = attachment0
+		alignOrientation.Attachment1 = attachment1
+		alignOrientation.Parent = seat
+	end
+	seat.AssemblyLinearVelocity += Vector3.new(0, liftForce, 0)
+end
+
+local function StopFlyBoost()
+	flyBoosting = false
+	local seat = GetSeat()
+	if seat and originalPhysicalProps then seat.CustomPhysicalProperties = originalPhysicalProps end
+	if alignOrientation then alignOrientation:Destroy() alignOrientation = nil end
+	if attachment0 then attachment0:Destroy() attachment0 = nil end
+	if attachment1 then attachment1:Destroy() attachment1 = nil end
+end
+
+-- ========= ECOUTEUR D'EXECUTION PHYSIQUE EN BOUCLE =========
+RunService.Heartbeat:Connect(function(dt)
+	local seat = GetSeat()
+	if not seat then return end
+
+	-- Automatisation intelligente des accélérations pour le Clavier PC standard & l'interface Mobile
+	if seat:IsA("VehicleSeat") and seat.Throttle > 0 then
+		local controllerCheck = false
+		pcall(function()
+			for _, input in ipairs(UserInputService:GetGamepadState(Enum.UserInputType.Gamepad1)) do
+				if input.KeyCode == binds.accel and input.Position.Z > 0.1 then controllerCheck = true end
+			end
+		end)
+		if not controllerCheck then accelerating = true end
+	elseif seat:IsA("VehicleSeat") and seat.Throttle == 0 and not UserInputService:IsKeyDown(pcBinds.boost) then
+		local controllerCheck = false
+		pcall(function()
+			for _, input in ipairs(UserInputService:GetGamepadState(Enum.UserInputType.Gamepad1)) do
+				if input.KeyCode == binds.accel and input.Position.Z > 0.1 then controllerCheck = true end
+			end
+		end)
+		if not controllerCheck then accelerating = false end
+	end
+
+	if accelerating then
+		local forward = seat.CFrame.LookVector
+		local vel = seat.AssemblyLinearVelocity
+		if realisticMode then
+			seat.AssemblyLinearVelocity = vel + forward * (accelerationMPH * dt / 2)
+		else
+			local targetSpeed = MPHtoStuds(maxMPH)
+			local accelStuds = MPHtoStuds(accelerationMPH)
+			local currentSpeed = vel:Dot(forward)
+			local newSpeed = math.min(currentSpeed + accelStuds * dt, targetSpeed)
+			seat.AssemblyLinearVelocity = Vector3.new(forward.X * newSpeed, vel.Y, forward.Z * newSpeed)
+		end
+	end
+
+	if flyBoosting then
+		local camDir = Camera.CFrame.LookVector
+		seat.AssemblyLinearVelocity += camDir * flyBoostPower * dt
+		seat.AssemblyLinearVelocity += Vector3.new(0, liftForce * 0.15 * dt, 0)
+		if keepVehicleUpright and attachment1 then
+			attachment1.WorldCFrame = CFrame.new(seat.Position) * CFrame.Angles(0, math.rad(seat.Orientation.Y), 0)
+		end
+	end
+end)
+
+---------------------------------------------------
+-- Lancement de ton écran de chargement (LOADING SCREEN)
+---------------------------------------------------
+local loadingGui = Instance.new("ScreenGui")
+loadingGui.Name = "ShidoLoading"
+loadingGui.IgnoreGuiInset = true
+loadingGui.ResetOnSpawn = false
+loadingGui.Parent = player:WaitForChild("PlayerGui")
+
+local bg = Instance.new("Frame")
+bg.Parent = loadingGui
+bg.Size = UDim2.new(1,0,1,0)
+bg.BackgroundColor3 = Color3.fromRGB(0,0,0)
+bg.BorderSizePixel = 0
+
+for i = 1,60 do
+	task.spawn(function()
+		local particle = Instance.new("Frame")
+		particle.Parent = bg
+		particle.Size = UDim2.new(0,math.random(2,7),0,math.random(2,7))
+		particle.BackgroundColor3 = Color3.fromRGB(255,255,255)
+		particle.BackgroundTransparency = 0.35
+		particle.BorderSizePixel = 0
+		particle.Position = UDim2.new(math.random(),0,1,0)
+
+		local corner = Instance.new("UICorner")
+		corner.Parent = particle
+		corner.CornerRadius = UDim.new(1,0)
+
+		while loadingGui.Parent do
+			particle.Position = UDim2.new(math.random(),0,1,0)
+			local tween = TweenService:Create(particle, TweenInfo.new(math.random(4,7), Enum.EasingStyle.Linear), {
+				Position = UDim2.new(particle.Position.X.Scale, 0, -0.2, 0),
+				BackgroundTransparency = 1
+			})
+			tween:Play()
+			tween.Completed:Wait()
+			particle.BackgroundTransparency = 0.35
+		end
+	end)
+end
+
+local logo = Instance.new("TextLabel")
+logo.Parent = bg
+logo.Size = UDim2.new(1,0,0,120)
+logo.Position = UDim2.new(0,0,0.24,0)
+logo.BackgroundTransparency = 1
+logo.Text = "BY SHIDO"
+logo.Font = Enum.Font.Gotham
+logo.TextScaled = true
+logo.TextColor3 = Color3.fromRGB(255,255,255)
+
+local logoStroke = Instance.new("UIStroke")
+logoStroke.Parent = logo
+logoStroke.Color = Color3.fromRGB(0,0,0)
+logoStroke.Thickness = 4
+
+local gradient = Instance.new("UIGradient")
+gradient.Parent = logo
+gradient.Color = ColorSequence.new{
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(255,255,255)),
+	ColorSequenceKeypoint.new(0.5, Color3.fromRGB(180,180,180)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(40,40,40))
+}
+
+local barBg = Instance.new("Frame")
+barBg.Parent = bg
+barBg.Size = IsMobile and UDim2.new(0.8,0,0,22) or UDim2.new(0,450,0,22)
+barBg.Position = UDim2.new(0.5,0,0.58,0)
+barBg.AnchorPoint = Vector2.new(0.5,0)
+barBg.BackgroundColor3 = Color3.fromRGB(20,20,20)
+barBg.BorderSizePixel = 0
+
+local barBgCorner = Instance.new("UICorner")
+barBgCorner.Parent = barBg
+barBgCorner.CornerRadius = UDim.new(1,0)
+
+local barBgStroke = Instance.new("UIStroke")
+barBgStroke.Parent = barBg
+barBgStroke.Color = Color3.fromRGB(255,255,255)
+barBgStroke.Thickness = 1
+
+local bar = Instance.new("Frame")
+bar.Parent = barBg
+bar.Size = UDim2.new(0,0,1,0)
+bar.BackgroundColor3 = Color3.fromRGB(255,255,255)
+bar.BorderSizePixel = 0
+
+local barCorner = Instance.new("UICorner")
+barCorner.Parent = bar
+barCorner.CornerRadius = UDim.new(1,0)
+
+local loadingText = Instance.new("TextLabel")
+loadingText.Parent = bg
+loadingText.Size = UDim2.new(1,0,0,35)
+loadingText.Position = UDim2.new(0,0,0.64,0)
+loadingText.BackgroundTransparency = 1
+loadingText.Text = "loading modules..."
+loadingText.Font = Enum.Font.Gotham
+loadingText.TextSize = 20
+loadingText.TextColor3 = Color3.fromRGB(255,255,255)
+
+local tweenLoad = TweenService:Create(bar, TweenInfo.new(3, Enum.EasingStyle.Sine), {Size = UDim2.new(1,0,1,0)})
+tweenLoad:Play()
+tweenLoad.Completed:Wait()
+
+loadingText.Text = "ready"
+task.wait(0.6)
+loadingGui:Destroy()
+
+---------------------------------------------------
+-- INTERFACE PRINCIPALE (MAIN GUI SHIDO NATIVE)
+---------------------------------------------------
+local gui = Instance.new("ScreenGui")
+gui.Name = "byShidoVehicle"
+gui.IgnoreGuiInset = true
+gui.ResetOnSpawn = false
+gui.Parent = player:WaitForChild("PlayerGui")
+
+local openButton = Instance.new("TextButton")
+openButton.Parent = gui
+openButton.Size = UDim2.new(0,50,0,50)
+openButton.Position = UDim2.new(0,15,0.5,-25)
+openButton.BackgroundColor3 = Color3.fromRGB(15,15,15)
+openButton.Text = "🚗"
+openButton.Font = Enum.Font.Gotham
+openButton.TextSize = 22
+openButton.TextColor3 = Color3.fromRGB(255,255,255)
+openButton.BorderSizePixel = 0
+
+local openCorner = Instance.new("UICorner") or Instance.new("UICorner").Parent == openButton; openCorner.CornerRadius = UDim.new(0,8); openCorner.Parent = openButton
+local openStroke = Instance.new("UIStroke") or Instance.new("UIStroke").Parent == openButton; openStroke.Color = Color3.fromRGB(255,255,255); openStroke.Thickness = 1; openStroke.Parent = openButton
+
+local frame = Instance.new("Frame")
+frame.Parent = gui
+frame.Size = UDim2.new(0,340,0,290)
+frame.Position = UDim2.new(0.5,0,0.5,0)
+frame.AnchorPoint = Vector2.new(0.5,0.5)
+frame.BackgroundColor3 = Color3.fromRGB(15,15,15)
+frame.BorderSizePixel = 0
+frame.Active = true
+frame.Draggable = true
+
+local frameCorner = Instance.new("UICorner"); frameCorner.CornerRadius = UDim.new(0,10); frameCorner.Parent = frame
+local frameStroke = Instance.new("UIStroke"); frameStroke.Color = Color3.fromRGB(255,255,255); frameStroke.Thickness = 1; frameStroke.Parent = frame
+
+local title = Instance.new("TextLabel")
+title.Parent = frame
+title.Size = UDim2.new(1,0,0,30)
+title.Position = UDim2.new(0,0,0,5)
+title.BackgroundTransparency = 1
+title.Text = "SHIDO ENGINE"
+title.Font = Enum.Font.GothamBold
+title.TextSize = 18
+title.TextColor3 = Color3.fromRGB(255,255,255)
+
+-- ========= STRUCTURE DES ONGLETS (TABS) =========
+local tabsContainer = Instance.new("Frame")
+tabsContainer.Parent = frame
+tabsContainer.Size = UDim2.new(0.9,0,0,30)
+tabsContainer.Position = UDim2.new(0.05,0,0,38)
+tabsContainer.BackgroundTransparency = 1
+
+local layouts = Instance.new("UIListLayout")
+layouts.Parent = tabsContainer
+layouts.FillDirection = Enum.FillDirection.Horizontal
+layouts.HorizontalAlignment = Enum.HorizontalAlignment.Center
+layouts.Padding = UDim.new(0,8)
+
+local pageVitesse = Instance.new("ScrollingFrame")
+local pageSautBoost = Instance.new("ScrollingFrame")
+local pageBinds = Instance.new("ScrollingFrame")
+
+local pages = {Vitesse = pageVitesse, Actions = pageSautBoost, Touches = pageBinds}
+
+local function InitPageStyle(scrollingFrame)
+	scrollingFrame.Size = UDim2.new(0.9,0,0,200)
+	scrollingFrame.Position = UDim2.new(0.05,0,0,78)
+	scrollingFrame.BackgroundTransparency = 1
+	scrollingFrame.BorderSizePixel = 0
+	scrollingFrame.ScrollBarThickness = 2
+	scrollingFrame.CanvasSize = UDim2.new(0,0,0,320)
+	scrollingFrame.Visible = false
+	scrollingFrame.Parent = frame
+	local pageList = Instance.new("UIListLayout")
+	pageList.Parent = scrollingFrame
+	pageList.Padding = UDim.new(0,6)
+end
+
+for name, p in pairs(pages) do
+	InitPageStyle(p)
+	local tabBtn = Instance.new("TextButton")
+	tabBtn.Name = name.."Tab"
+	tabBtn.Size = UDim2.new(0,90,1,0)
+	tabBtn.BackgroundColor3 = Color3.fromRGB(25,25,25)
+	tabBtn.Text = name
+	tabBtn.Font = Enum.Font.Gotham
+	tabBtn.TextSize = 12
+	tabBtn.TextColor3 = Color3.fromRGB(180,180,180)
+	tabBtn.Parent = tabsContainer
+	local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0,4); c.Parent = tabBtn
+	local s = Instance.new("UIStroke"); s.Color = Color3.fromRGB(40,40,40); s.Thickness = 1; s.Parent = tabBtn
+
+	tabBtn.MouseButton1Click:Connect(function()
+		for _, v in pairs(pages) do v.Visible = false end
+		for _, b in ipairs(tabsContainer:GetChildren()) do if b:IsA("TextButton") then b.TextColor3 = Color3.fromRGB(180,180,180) b.UIStroke.Color = Color3.fromRGB(40,40,40) end end
+		p.Visible = true
+		tabBtn.TextColor3 = Color3.fromRGB(255,255,255)
+		tabBtn.UIStroke.Color = Color3.fromRGB(255,255,255)
+	end)
+end
+pageVitesse.Visible = true
+tabsContainer.VitesseTab.TextColor3 = Color3.fromRGB(255,255,255)
+tabsContainer.VitesseTab.UIStroke.Color = Color3.fromRGB(255,255,255)
+
+-- ========= ASSISTANTS DE CREATION D'ELEMENTS GRAPHIQUES INTERNES =========
+local function CreateTextBoxOption(parent, labelText, defaultVal, callback)
+	local container = Instance.new("Frame")
+	container.Size = UDim2.new(1,0,0,40)
+	container.BackgroundTransparency = 1
+	container.Parent = parent
+
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(0.5,0,1,0)
+	lbl.BackgroundTransparency = 1
+	lbl.Text = labelText
+	lbl.Font = Enum.Font.Gotham
+	lbl.TextSize = 13
+	lbl.TextColor3 = Color3.fromRGB(200,200,200)
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.Parent = container
+
+	local box = Instance.new("TextBox")
+	box.Size = UDim2.new(0.45,0,0.8,0)
+	box.Position = UDim2.new(0.55,0,0.1,0)
+	box.BackgroundColor3 = Color3.fromRGB(25,25,25)
+	box.Text = tostring(defaultVal)
+	box.Font = Enum.Font.Gotham
+	box.TextSize = 13
+	box.TextColor3 = Color3.fromRGB(255,255,255)
+	box.ClearTextOnFocus = false
+	box.Parent = container
+	Instance.new("UICorner").Parent = box
+	local s = Instance.new("UIStroke"); s.Color = Color3.fromRGB(60,60,60); s.Parent = box
+
+	box.FocusLost:Connect(function()
+		local num = tonumber(box.Text)
+		if num then callback(num) else box.Text = tostring(defaultVal) end
+	end)
+end
+
+local function CreateToggleOption(parent, labelText, defaultState, callback)
+	local container = Instance.new("Frame")
+	container.Size = UDim2.new(1,0,0,40)
+	container.BackgroundTransparency = 1
+	container.Parent = parent
+
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(0.6,0,1,0)
+	lbl.BackgroundTransparency = 1
+	lbl.Text = labelText
+	lbl.Font = Enum.Font.Gotham
+	lbl.TextSize = 13
+	lbl.TextColor3 = Color3.fromRGB(200,200,200)
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.Parent = container
+
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(0.35,0,0.8,0)
+	btn.Position = UDim2.new(0.65,0,0.1,0)
+	btn.BackgroundColor3 = defaultState and Color3.fromRGB(40,120,40) or Color3.fromRGB(40,40,40)
+	btn.Text = defaultState and "ON" or "OFF"
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 12
+	btn.TextColor3 = Color3.fromRGB(255,255,255)
+	btn.Parent = container
+	Instance.new("UICorner").Parent = btn
+	local s = Instance.new("UIStroke"); s.Color = Color3.fromRGB(80,80,80); s.Parent = btn
+
+	local state = defaultState
+	btn.MouseButton1Click:Connect(function()
+		state = not state
+		btn.BackgroundColor3 = state and Color3.fromRGB(40,120,40) or Color3.fromRGB(40,40,40)
+		btn.Text = state and "ON" or "OFF"
+		callback(state)
+	end)
+end
+
+local function CreateActionButton(parent, text, callback)
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1,0,0,36)
+	btn.BackgroundColor3 = Color3.fromRGB(30,30,30)
+	btn.Text = text
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 13
+	btn.TextColor3 = Color3.fromRGB(255,255,255)
+	btn.Parent = parent
+	Instance.new("UICorner").Parent = btn
+	local s = Instance.new("UIStroke"); s.Color = Color3.fromRGB(70,70,70); s.Parent = btn
+	btn.MouseButton1Click:Connect(callback)
+	return btn
+end
+
+-- ====== REMPLISSAGE DE L'ONGLET : VITESSE ======
+CreateTextBoxOption(pageVitesse, "Vitesse Max (MPH)", maxMPH, function(v) maxMPH = v end)
+CreateTextBoxOption(pageVitesse, "Accélération (MPH/s)", accelerationMPH, function(v) accelerationMPH = v end)
+CreateToggleOption(pageVitesse, "Inertie Réaliste", false, function(v) realisticMode = v end)
+if IsMobile then
+	CreateToggleOption(pageVitesse, "[Mobile] Forcer Avancer", false, function(v) accelerating = v end)
+end
+
+-- ====== REMPLISSAGE DE L'ONGLET : ACTIONS ACCESSOIRES ======
+CreateTextBoxOption(pageSautBoost, "Puissance Boost (%)", velocityMult*100, function(v) velocityMult = v/100 end)
+CreateTextBoxOption(pageSautBoost, "Puissance Frein (%)", velocityMult2*100, function(v) velocityMult2 = v/100 end)
+CreateTextBoxOption(pageSautBoost, "Hauteur Saut (Studs)", jumpPower, function(v) jumpPower = v end)
+CreateTextBoxOption(pageSautBoost, "Vitesse Vol Caméra", flyBoostPower, function(v) flyBoostPower = v end)
+CreateToggleOption(pageSautBoost, "Stabiliser Vol Droit", true, function(v) keepVehicleUpright = v if not v then StopFlyBoost() end end)
+
+CreateActionButton(pageSautBoost, "🚀 Activer Boost Instantané", ExecuteBoost)
+CreateActionButton(pageSautBoost, "🛑 Actionner Freinage", ExecuteBrake)
+CreateActionButton(pageSautBoost, "❌ Arrêt Total Véhicule", ExecuteStop)
+if IsMobile then
+	CreateToggleOption(pageSautBoost, "[Mobile] Switch Vol Caméra", false, function(v) if v then StartFlyBoost() else StopFlyBoost() end end)
+end
+
+-- ====== REMPLISSAGE DE L'ONGLET : INTERRUPTEURS DE TOUCHES (SETTINGS) ======
+local waitingBind = nil
+local rebindButtons = {}
+
+local function StartRebindFlow(actionName)
+	waitingBind = actionName
+	if rebindButtons[actionName] then rebindButtons[actionName].Text = "... Appuie ..." end
+end
+
+local function AddRebindButton(action, cleanName)
+	local btn = CreateActionButton(pageBinds, cleanName.." : " .. pcBinds[action].Name .. " / " .. binds[action].Name, function()
+		StartRebindFlow(action)
+	end)
+	rebindButtons[action] = btn
+end
+
+AddRebindButton("boost", "Boost")
+AddRebindButton("brake", "Frein")
+AddRebindButton("stop", "Stop")
+AddRebindButton("jump", "Saut")
+AddRebindButton("flyBoost", "Vol Caméra")
+
+-- ========= CAPTURE INTELLIGENTE ET REASSIGNATION DES ENTRÉES =========
+UserInputService.InputBegan:Connect(function(input, processed)
+	if processed then return end
+
+	if waitingBind then
+		if input.UserInputType == Enum.UserInputType.Keyboard then
+			pcBinds[waitingBind] = input.KeyCode
+			rebindButtons[waitingBind].Text = waitingBind:upper() .. " : " .. input.KeyCode.Name
+			waitingBind = nil
+		elseif input.UserInputType == Enum.UserInputType.Gamepad1 then
+			binds[waitingBind] = input.KeyCode
+			rebindButtons[waitingBind].Text = waitingBind:upper() .. " : " .. input.KeyCode.Name
+			waitingBind = nil
+		end
+		return
+	end
+
+	if input.UserInputType == Enum.UserInputType.Gamepad1 then
+		if input.KeyCode == binds.boost then ExecuteBoost()
+		elseif input.KeyCode == binds.accel then accelerating = true
+		elseif input.KeyCode == binds.brake then ExecuteBrake()
+		elseif input.KeyCode == binds.stop then ExecuteStop()
+		elseif input.KeyCode == binds.jump then ExecuteJump()
+		elseif input.KeyCode == binds.flyBoost then StartFlyBoost()
+		end
+	elseif input.UserInputType == Enum.UserInputType.Keyboard then
+		if input.KeyCode == pcBinds.boost then ExecuteBoost()
+		elseif input.KeyCode == pcBinds.brake then ExecuteBrake()
+		elseif input.KeyCode == pcBinds.stop then ExecuteStop()
+		elseif input.KeyCode == pcBinds.jump then ExecuteJump()
+		elseif input.KeyCode == pcBinds.flyBoost then StartFlyBoost()
+		end
+	end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.Gamepad1 then
+		if input.KeyCode == binds.accel then accelerating = false
+		elseif input.KeyCode == binds.flyBoost then StopFlyBoost() end
+	elseif input.UserInputType == Enum.UserInputType.Keyboard then
+		if input.KeyCode == pcBinds.flyBoost then StopFlyBoost() end
+	end
+end)
+
+-- Visibilité Ouvrir/Fermer
+local opened = true
+openButton.MouseButton1Click:Connect(function()
+	opened = not opened
+	frame.Visible = opened
+end)
